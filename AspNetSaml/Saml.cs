@@ -321,32 +321,90 @@ namespace Saml
 		protected readonly string _id;
 		protected readonly string _issue_instant;
 		protected readonly string _issuer;
-		
-		protected static readonly XmlWriterSettings _xmlSettings = new XmlWriterSettings {
+		protected readonly X509Certificate2 _signingCertificate;
+
+		protected static readonly XmlWriterSettings _xmlSettings = new XmlWriterSettings
+		{
 			OmitXmlDeclaration = true,
 			Encoding = new UTF8Encoding(false)
 		};
 
-		protected BaseRequest(string issuer) {
+		protected BaseRequest(string issuer, X509Certificate2 signingCertificate = null)
+		{
 			_id = $"_{Guid.NewGuid()}";
 			_issue_instant = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
-
 			_issuer = issuer;
+			_signingCertificate = signingCertificate;
 		}
 
 		public abstract string GetRequest();
 
-		protected static string ConvertToBase64Deflated(MemoryStream streamInput) {
+		protected static string ConvertToBase64Deflated(MemoryStream streamInput)
+		{
 			streamInput.Seek(0, SeekOrigin.Begin);
 
 			//https://stackoverflow.com/questions/25120025/acs75005-the-request-is-not-a-valid-saml2-protocol-message-is-showing-always%3C/a%3E
-			using (var compressed = new MemoryStream()) {
-				using (var deflate = new DeflateStream(compressed, CompressionMode.Compress, leaveOpen: true)) {
+			using (var compressed = new MemoryStream())
+			{
+				using (var deflate = new DeflateStream(compressed, CompressionMode.Compress, leaveOpen: true))
+				{
 					streamInput.CopyTo(deflate);
 				}
-				
+
 				return Convert.ToBase64String(compressed.GetBuffer(), 0, (int)compressed.Length, Base64FormattingOptions.None);
 			}
+		}
+
+		/// <summary>
+		/// Signs the request XML with the SP's certificate using XML-DSig
+		/// </summary>
+		/// <param name="requestXml">The request XML string</param>
+		/// <returns>Signed XML string with ds:Signature element</returns>
+		protected string SignXml(string requestXml)
+		{
+			if (_signingCertificate == null)
+				throw new InvalidOperationException("Signing certificate not provided");
+
+			// DIAGNOSTIC: Log certificate key details to validate CNG vs CSP issue
+			var rsaPrivateKey = System.Security.Cryptography.X509Certificates.RSACertificateExtensions
+				.GetRSAPrivateKey(_signingCertificate);
+			
+			var doc = new XmlDocument { PreserveWhitespace = true, XmlResolver = null };
+			doc.LoadXml(requestXml);
+
+			var signedXml = new SignedXml(doc);
+			signedXml.SigningKey = rsaPrivateKey ?? _signingCertificate.PrivateKey;
+			signedXml.SignedInfo.CanonicalizationMethod = SignedXml.XmlDsigC14NTransformUrl;
+			signedXml.SignedInfo.SignatureMethod = SignedXml.XmlDsigRSASHA256Url;
+
+			var reference = new Reference { Uri = "#" + _id };
+			reference.DigestMethod = SignedXml.XmlDsigSHA256Url;
+			reference.AddTransform(new XmlDsigC14NTransform());
+			signedXml.AddReference(reference);
+
+			var keyInfo = new KeyInfo();
+			keyInfo.AddClause(new KeyInfoX509Data(_signingCertificate.RawData));
+			signedXml.KeyInfo = keyInfo;
+
+			signedXml.ComputeSignature();
+
+			var signatureElement = doc.ImportNode(signedXml.GetXml(), true);
+			
+			// Insert signature AFTER the Issuer element (per SAML 2.0 schema ordering)
+			// The Issuer element must come before Signature in AuthnRequest
+			var nsm = new XmlNamespaceManager(doc.NameTable);
+			nsm.AddNamespace("saml", "urn:oasis:names:tc:SAML:2.0:assertion");
+			var issuerElement = doc.DocumentElement.SelectSingleNode("saml:Issuer", nsm);
+			if (issuerElement != null)
+			{
+				doc.DocumentElement.InsertAfter(signatureElement, issuerElement);
+			}
+			else
+			{
+				doc.DocumentElement.InsertBefore(signatureElement, doc.DocumentElement.FirstChild);
+			}
+
+			return doc.OuterXml;
 		}
 
 		/// <summary>
@@ -361,7 +419,7 @@ namespace Saml
 
 			var url = samlEndpoint + queryStringSeparator + "SAMLRequest=" + Uri.EscapeDataString(GetRequest());
 
-			if (!string.IsNullOrEmpty(relayState)) 
+			if (!string.IsNullOrEmpty(relayState))
 			{
 				url += "&RelayState=" + Uri.EscapeDataString(relayState);
 			}
@@ -379,7 +437,8 @@ namespace Saml
 		/// </summary>
 		/// <param name="issuer">put your EntityID here</param>
 		/// <param name="assertionConsumerServiceUrl">put your return URL here</param>
-		public AuthRequest(string issuer, string assertionConsumerServiceUrl) : base(issuer)
+		/// <param name="signingCertificate">optional SP certificate for signing the request</param>
+		public AuthRequest(string issuer, string assertionConsumerServiceUrl, X509Certificate2 signingCertificate = null) : base(issuer, signingCertificate)
 		{
 			_assertionConsumerServiceUrl = assertionConsumerServiceUrl;
 		}
@@ -427,7 +486,15 @@ namespace Saml
 					xw.WriteEndElement();
 				}
 
-				return ConvertToBase64Deflated(ms);
+				var xml = Encoding.UTF8.GetString(ms.ToArray());
+
+				// Sign the XML if certificate is available
+				if (_signingCertificate != null)
+				{
+					xml = SignXml(xml);
+				}
+
+				return ConvertToBase64Deflated(new MemoryStream(Encoding.UTF8.GetBytes(xml)));
 			}
 		}
 	}
@@ -439,11 +506,11 @@ namespace Saml
 	{
 		private readonly string _nameId;
 
-		public SignoutRequest(string issuer, string nameId) : base(issuer)
+		public SignoutRequest(string issuer, string nameId, X509Certificate2 signingCertificate = null) : base(issuer, signingCertificate)
 		{
 			_nameId = nameId;
 		}
-		
+
 		public override string GetRequest()
 		{
 			using (var ms = new MemoryStream())
@@ -466,7 +533,15 @@ namespace Saml
 					xw.WriteEndElement();
 				}
 
-				return ConvertToBase64Deflated(ms);
+				var xml = Encoding.UTF8.GetString(ms.ToArray());
+
+				// Sign the XML if certificate is available
+				if (_signingCertificate != null)
+				{
+					xml = SignXml(xml);
+				}
+
+				return ConvertToBase64Deflated(new MemoryStream(Encoding.UTF8.GetBytes(xml)));
 			}
 		}
 	}
@@ -479,8 +554,9 @@ namespace Saml
 		/// <param name="entityId">Your SP EntityID</param>
 		/// <param name="assertionConsumerServiceUrl">Your Assertion Consumer Service URL (where IdP sends responses)</param>
 		/// <param name="singleLogoutServiceUrl">Optional: Your Single Logout Service URL (where IdP sends LogoutRequests)</param>
+		/// <param name="signingCertificate">Optional: SP signing certificate to include in metadata</param>
 		/// <returns>XML metadata string</returns>
-		public static string Generate(string entityId, string assertionConsumerServiceUrl, string singleLogoutServiceUrl = null)
+		public static string Generate(string entityId, string assertionConsumerServiceUrl, string singleLogoutServiceUrl = null, X509Certificate2 signingCertificate = null)
 		{
 			string sloServiceElement = "";
 			if (!string.IsNullOrEmpty(singleLogoutServiceUrl))
@@ -490,16 +566,35 @@ namespace Saml
 			<md:SingleLogoutService Binding=""urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST"" Location=""{singleLogoutServiceUrl}"" />";
 			}
 
+			// Build KeyDescriptor with certificate if provided
+			string keyDescriptorElement = "";
+			bool authnRequestsSigned = false;
+
+			if (signingCertificate != null)
+			{
+				authnRequestsSigned = true;
+				string certBase64 = Convert.ToBase64String(signingCertificate.RawData);
+				keyDescriptorElement = $@"
+		<md:KeyDescriptor use=""signing"">
+			<ds:KeyInfo xmlns:ds=""http://www.w3.org/2000/09/xmldsig#"">
+				<ds:X509Data>
+					<ds:X509Certificate>{certBase64}</ds:X509Certificate>
+				</ds:X509Data>
+			</ds:KeyInfo>
+		</md:KeyDescriptor>";
+			}
+
 			// Construct the final metadata XML
 			// NOTE: Using string interpolation with $@ can be tricky with complex XML and quotes.
 			// Consider using XmlWriter or Linq to XML for more robust XML generation if needed.
 			return $@"<?xml version=""1.0""?>
 <md:EntityDescriptor xmlns:md=""urn:oasis:names:tc:SAML:2.0:metadata""
-	validUntil=""{DateTime.UtcNow.AddYears(1).ToString("s")}Z"" 
+	xmlns:ds=""http://www.w3.org/2000/09/xmldsig#""
+	validUntil=""{DateTime.UtcNow.AddYears(1).ToString("s")}Z""
 	entityID=""{entityId}"">
-	
-	<md:SPSSODescriptor AuthnRequestsSigned=""false"" WantAssertionsSigned=""true"" protocolSupportEnumeration=""urn:oasis:names:tc:SAML:2.0:protocol"">
-	
+
+	<md:SPSSODescriptor AuthnRequestsSigned=""{authnRequestsSigned}"" WantAssertionsSigned=""true"" protocolSupportEnumeration=""urn:oasis:names:tc:SAML:2.0:protocol"">
+		{keyDescriptorElement}
 		<md:NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:unspecified</md:NameIDFormat>
 
 		<md:AssertionConsumerService Binding=""urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST""
@@ -509,4 +604,217 @@ namespace Saml
 </md:EntityDescriptor>";
 		}
 	}
+
+	public class IdpMetadata
+	{
+		/// <summary>
+		/// Single Sign-On endpoint
+		/// </summary>
+		public class SsoEndpoint
+		{
+			public string Binding { get; set; }
+			public string Location { get; set; }
+		}
+
+		/// <summary>
+		/// X.509 certificate with optional use (signing/encryption)
+		/// </summary>
+		public class IdpCertificate
+		{
+			public string Use { get; set; } // "signing" or "encryption"
+			public byte[] RawData { get; set; }
+			public string Thumbprint { get; set; }
+			public string Subject { get; set; }
+			public DateTime? ValidFrom { get; set; }
+			public DateTime? ValidTo { get; set; }
+
+			/// <summary>
+			/// Returns the certificate in PEM format (-----BEGIN CERTIFICATE-----...-----END CERTIFICATE-----)
+			/// </summary>
+			public string ToPem()
+			{
+				if (RawData == null || RawData.Length == 0)
+					return null;
+
+				return "-----BEGIN CERTIFICATE-----\n"
+					+ Convert.ToBase64String(RawData, Base64FormattingOptions.InsertLineBreaks)
+					+ "\n-----END CERTIFICATE-----";
+			}
+		}
+
+		public string EntityId { get; set; }
+		public string Name { get; set; } // Organization name (if present)
+		public DateTime? ValidUntil { get; set; }
+		public bool? WantAssertionsSigned { get; set; }
+		public string ProtocolSupportEnumeration { get; set; }
+		public List<string> NameIdFormats { get; } = new List<string>();
+		public List<SsoEndpoint> SingleSignOnServices { get; } = new List<SsoEndpoint>();
+		public List<SsoEndpoint> SingleLogoutServices { get; } = new List<SsoEndpoint>();
+		public List<IdpCertificate> Certificates { get; } = new List<IdpCertificate>();
+
+		// Convenience helpers
+		public string HttpPostSSOUrl => SingleSignOnServices.FirstOrDefault(s => s.Binding == "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST")?.Location;
+		public string HttpRedirectSSOUrl => SingleSignOnServices.FirstOrDefault(s => s.Binding == "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect")?.Location;
+		public string HttpPostSLOUrl => SingleLogoutServices.FirstOrDefault(s => s.Binding == "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST")?.Location;
+		public string HttpRedirectSLOUrl => SingleLogoutServices.FirstOrDefault(s => s.Binding == "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect")?.Location;
+		public byte[] SigningCertificateRaw => Certificates.FirstOrDefault(c => c.Use == "signing")?.RawData ?? Certificates.FirstOrDefault()?.RawData;
+
+		/// <summary>
+		/// Returns the IdP's signing certificate in PEM format, or the first available certificate if no signing cert found
+		/// </summary>
+		public string SigningCertificatePem => Certificates.FirstOrDefault(c => c.Use == "signing")?.ToPem() ?? Certificates.FirstOrDefault()?.ToPem();
+
+		/// <summary>
+		/// Parses an IdP metadata.xml string into an IdpMetadata object
+		/// </summary>
+		public static IdpMetadata Parse(string metadataXml)
+		{
+			var doc = new XmlDocument { PreserveWhitespace = true, XmlResolver = null };
+			doc.LoadXml(metadataXml);
+
+			var ns = new XmlNamespaceManager(doc.NameTable);
+			ns.AddNamespace("md", "urn:oasis:names:tc:SAML:2.0:metadata");
+			ns.AddNamespace("ds", "http://www.w3.org/2000/09/xmldsig#");
+			ns.AddNamespace("shibmd", "urn:mace:shibboleth:metadata:1.0");
+
+			var meta = new IdpMetadata();
+
+			// EntityDescriptor
+			var entityDesc = doc.SelectSingleNode("/md:EntityDescriptor", ns);
+			if (entityDesc != null)
+			{
+				meta.EntityId = entityDesc.Attributes?["entityID"]?.Value;
+				var validUntilStr = entityDesc.Attributes?["validUntil"]?.Value;
+				if (!string.IsNullOrEmpty(validUntilStr) && DateTime.TryParse(validUntilStr, out var validUntil))
+					meta.ValidUntil = validUntil;
+			}
+
+			// IDPSSODescriptor
+			var idpSSO = doc.SelectSingleNode("/md:EntityDescriptor/md:IDPSSODescriptor", ns);
+			if (idpSSO != null)
+			{
+				meta.WantAssertionsSigned = idpSSO.Attributes?["WantAssertionsSigned"]?.Value == "true";
+				meta.ProtocolSupportEnumeration = idpSSO.Attributes?["protocolSupportEnumeration"]?.Value;
+			}
+
+			// NameID formats
+			var nameIdFormats = doc.SelectNodes("/md:EntityDescriptor/md:IDPSSODescriptor/md:NameIDFormat", ns);
+			if (nameIdFormats != null)
+				foreach (XmlNode n in nameIdFormats)
+					if (!string.IsNullOrWhiteSpace(n.InnerText))
+						meta.NameIdFormats.Add(n.InnerText.Trim());
+
+			// SSO endpoints (preferring ones with index attribute for ordering)
+			var ssoNodes = doc.SelectNodes("/md:EntityDescriptor/md:IDPSSODescriptor/md:SingleSignOnService", ns);
+			if (ssoNodes != null)
+			{
+				XmlNode best = null;
+				int bestIndex = int.MaxValue;
+				foreach (XmlNode n in ssoNodes)
+				{
+					var loc = n.Attributes?["Location"]?.Value;
+					var bind = n.Attributes?["Binding"]?.Value;
+					if (string.IsNullOrEmpty(loc) || string.IsNullOrEmpty(bind)) continue;
+
+					var idx = n.Attributes?["index"] != null ? int.TryParse(n.Attributes["index"].Value, out var i) ? i : int.MaxValue : int.MaxValue;
+
+					if (best == null || idx < bestIndex)
+					{
+						best = n;
+						bestIndex = idx;
+					}
+
+					meta.SingleSignOnServices.Add(new SsoEndpoint { Binding = bind, Location = loc });
+				}
+				// Also add best as "preferred" if we found it (it's already in the list, noop)
+			}
+
+			// SLO endpoints
+			var sloNodes = doc.SelectNodes("/md:EntityDescriptor/md:IDPSSODescriptor/md:SingleLogoutService", ns);
+			if (sloNodes != null)
+			{
+				XmlNode best = null;
+				int bestIndex = int.MaxValue;
+				foreach (XmlNode n in sloNodes)
+				{
+					var loc = n.Attributes?["Location"]?.Value;
+					var bind = n.Attributes?["Binding"]?.Value;
+					if (string.IsNullOrEmpty(loc) || string.IsNullOrEmpty(bind)) continue;
+
+					var idx = n.Attributes?["index"] != null ? int.TryParse(n.Attributes["index"].Value, out var i) ? i : int.MaxValue : int.MaxValue;
+
+					if (best == null || idx < bestIndex)
+					{
+						best = n;
+						bestIndex = idx;
+					}
+
+					meta.SingleLogoutServices.Add(new SsoEndpoint { Binding = bind, Location = loc });
+				}
+			}
+
+			// Organization name (optional, try common locations)
+			var orgName = doc.SelectSingleNode("/md:EntityDescriptor/md:Organization/md:OrganizationName", ns)?.InnerText
+				?? doc.SelectSingleNode("/md:EntityDescriptor/md:OrganizationDisplayName", ns)?.InnerText
+				?? doc.SelectSingleNode("/md:EntityDescriptor/md:Organization/md:DisplayName", ns)?.InnerText;
+			meta.Name = orgName;
+
+			// KeyDescriptor / Certificates
+			var keyDescs = doc.SelectNodes("/md:EntityDescriptor/md:IDPSSODescriptor/md:KeyDescriptor", ns);
+			if (keyDescs != null)
+			{
+				foreach (XmlNode kd in keyDescs)
+				{
+					var use = kd.Attributes?["use"]?.Value;
+					var certNode = kd.SelectSingleNode("ds:KeyInfo/ds:X509Data/ds:X509Certificate", ns);
+					if (certNode != null && !string.IsNullOrWhiteSpace(certNode.InnerText))
+					{
+						try
+						{
+							var rawData = Convert.FromBase64String(certNode.InnerText.Trim());
+							var x509 = new X509Certificate2(rawData);
+							meta.Certificates.Add(new IdpCertificate
+							{
+								Use = use,
+								RawData = rawData,
+								Thumbprint = x509.Thumbprint,
+								Subject = x509.Subject,
+								ValidFrom = x509.NotBefore,
+								ValidTo = x509.NotAfter
+							});
+						}
+						catch { /* skip invalid certs */ }
+					}
+				}
+			}
+
+			// Fallback: try to find any X509Certificate directly in the IdP SSO descriptor (some providers put it loose)
+			if (meta.Certificates.Count == 0)
+			{
+				var looseCert = doc.SelectSingleNode("/md:EntityDescriptor/md:IDPSSODescriptor/ds:KeyInfo/ds:X509Data/ds:X509Certificate", ns)
+					?? doc.SelectSingleNode("//ds:X509Certificate", ns);
+				if (looseCert != null && !string.IsNullOrWhiteSpace(looseCert.InnerText))
+				{
+					try
+					{
+						var rawData = Convert.FromBase64String(looseCert.InnerText.Trim());
+						var x509 = new X509Certificate2(rawData);
+						meta.Certificates.Add(new IdpCertificate
+						{
+							Use = null,
+							RawData = rawData,
+							Thumbprint = x509.Thumbprint,
+							Subject = x509.Subject,
+							ValidFrom = x509.NotBefore,
+							ValidTo = x509.NotAfter
+						});
+					}
+					catch { /* skip */ }
+				}
+			}
+
+			return meta;
+		}
+	}
 }
+
